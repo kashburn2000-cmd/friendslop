@@ -2,7 +2,7 @@
 
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ"; // no I or O (look like 1/0)
 const AVATARS = ["🦝","🐷","🦆","🐸","💀","👽","🤡","🐙","🦄","🌭","🧀","🥸","👹","🤠","🐢","🦞"];
-const APP_PREFIX = "friendslop-v1-";
+const APP_PREFIX = "slopquest-v1-";
 
 function makeRoomCode() {
   let s = "";
@@ -107,6 +107,9 @@ const SFX = {
   tick() { this._blip(880, 0.07, "square", 0.045); },
   pop() { this._blip(520, 0.09, "triangle", 0.08); this._blip(780, 0.09, "triangle", 0.06, 0.05); },
   reveal() { this._blip(330, 0.12, "sawtooth", 0.05); this._blip(494, 0.12, "sawtooth", 0.05, 0.1); this._blip(659, 0.2, "sawtooth", 0.06, 0.2); },
+  coin() { this._blip(988, 0.08, "square", 0.06); this._blip(1319, 0.14, "square", 0.06, 0.07); },
+  hurt() { this._blip(220, 0.16, "sawtooth", 0.07); this._blip(150, 0.22, "sawtooth", 0.06, 0.1); },
+  dice() { [700, 900, 600, 1000].forEach((f, i) => this._blip(f, 0.05, "square", 0.04, i * 0.06)); },
   sloplock() { [523, 659, 784, 1047].forEach((f, i) => this._blip(f, 0.16, "square", 0.06, i * 0.09)); },
   fanfare() { [392, 523, 659, 784, 659, 784, 1047].forEach((f, i) => this._blip(f, 0.22, "triangle", 0.08, i * 0.14)); },
 };

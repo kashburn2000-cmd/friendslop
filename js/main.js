@@ -7,12 +7,12 @@ const Main = (() => {
     if (room.length === 4) { showJoin(null, room); return; }
 
     setApp(`<div class="screen">
-      <div class="logo">FRIEND<span class="drip">SLOP</span></div>
-      <div class="tagline">a party game for your worst friends · 3–8 players · phones as controllers</div>
+      <div class="logo">SLOP<span class="drip">QUEST</span></div>
+      <div class="tagline">a chaotic dungeon board game for your worst friends · 3–8 players · phones as controllers</div>
       <div style="height:4vh"></div>
       <button class="btn" id="joinBtn">📱 JOIN ON THIS PHONE</button>
       <button class="btn pink" id="hostBtn">📺 HOST ON THIS TV</button>
-      <div class="status-note">One screen everyone can see hosts the game.<br/>Everyone else joins from their phone browser.</div>
+      <div class="status-note">The TV is the dungeon board. Your phone is your hand of cards.<br/>Race, rob, and shove your friends. Richest slob wins.</div>
     </div>`);
     $("#hostBtn").onclick = () => Host.start();
     $("#joinBtn").onclick = () => showJoin();
@@ -24,7 +24,7 @@ const Main = (() => {
     let avatar = AVATARS.includes(lastAvatar) ? lastAvatar : pickOne(AVATARS);
 
     setApp(`<div class="screen">
-      <div class="logo" style="font-size:2.4rem;margin-top:2vh">FRIEND<span class="drip">SLOP</span></div>
+      <div class="logo" style="font-size:2.4rem;margin-top:2vh">SLOP<span class="drip">QUEST</span></div>
       <div class="err">${esc(error || "")}</div>
       <div class="field-label">room code (on the TV)</div>
       <input class="input code" id="room" maxlength="4" autocomplete="off" autocapitalize="characters"
@@ -66,8 +66,8 @@ const Main = (() => {
 
   window.addEventListener("DOMContentLoaded", () => {
     if (typeof Peer === "undefined") {
-      setApp(`<div class="screen"><div class="logo">FRIEND<span class="drip">SLOP</span></div>
-        <div class="err">Couldn't load the networking library (PeerJS CDN blocked?). Check your connection and refresh.</div></div>`);
+      setApp(`<div class="screen"><div class="logo">SLOP<span class="drip">QUEST</span></div>
+        <div class="err">Couldn't load the networking library. Check your connection and refresh.</div></div>`);
       return;
     }
     showLanding();

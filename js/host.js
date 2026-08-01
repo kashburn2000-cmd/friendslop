@@ -1,53 +1,57 @@
-// FRIENDSLOP host (the TV). Owns all game state; phones are controllers.
+// SLOP QUEST host (the TV). Owns all game state; phones are controllers.
 
 const Host = (() => {
   // ----- tuning -----
   const MIN_PLAYERS = 3;
   const MAX_PLAYERS = 8;
-  const ANSWER_SECONDS = 90;
-  const FINAL_ANSWER_SECONDS = 75;
-  const VOTE_SECONDS = 25;
-  const FVOTE_SECONDS = 45;
-  const INTRO_MS = 5200;
-  const REVEAL_MS = 8000;
-  const SCORES_MS = 9000;
-  const FREVEAL_MS = 12000;
-  const ROUNDS = [
-    { n: 1, title: "SLOP CLASH", mult: 1, sub: "Two players answered the same prompt. Everyone else votes for the better slop." },
-    { n: 2, title: "SLOP CLASH II", mult: 2, sub: "Same deal, DOUBLE points. Betray your friends accordingly." },
-    { n: 3, title: "THE FINAL SLOP", mult: 3, sub: "ONE prompt. EVERYONE answers. You get TWO votes. Triple points." },
-  ];
+  const BOARD_LEN = 36; // tiles 0..35, a full serpentine grid
+  const BOARD_COLS = 9;
+  const BOARD_ROWS = Math.ceil(BOARD_LEN / BOARD_COLS);
+  const TURN_CAP = 12; // turns per floor before the dungeon collapses
+  const MAX_HEARTS = 3;
+  const T = Object.assign({
+    pickSeconds: 30,
+    choiceSeconds: 15,
+    stepMs: 1100,   // pause between resolution beats
+    hopMs: 300,     // pawn hop animation
+    introMs: 5500,
+    floorEndMs: 9000,
+  }, window.FRIENDSLOP_TIMING || {});
 
   // ----- state -----
   let peer = null;
   let code = null;
-  let phase = "BOOT"; // BOOT LOBBY INTRO ANSWER VOTE REVEAL SCORES FANSWER FVOTE FREVEAL WINNER
-  let players = []; // {id, key, name, avatar, score, lastRoundGain, connected, conn}
+  let phase = "BOOT"; // BOOT LOBBY INTRO PICK RESOLVE FLOOR_END WINNER
+  let players = []; // {id,key,name,avatar,conn,connected,lastSeen,gold,hearts,pos,hand,pick}
   let nextPlayerNum = 1;
-  let round = 0; // index into ROUNDS
-  let deck = [];
-  let finalDeck = [];
-  let clashes = []; // {cid, prompt, entries:[{pid,text}], votes:{voterId:0|1}}
-  let clashIdx = 0;
-  let lastReveal = null; // computed reveal data for re-renders
-  let fPrompt = null;
-  let fAnswers = []; // {aid, pid, text}
-  let fVotes = {}; // voterId -> [aid, aid]
-  let fResults = null;
+  let floorNum = 0;
+  let board = []; // [{type}]
+  let turnInFloor = 0;
+  let floorEnded = false;
+  let finisher = null;
+  let collapsed = false;
+  let pendingChoice = null; // {pid, spec, endsAt, resolve}
+  let resolveToken = 0;
+  let lastBanner = "";
   let phaseTimer = null;
   let phaseEndsAt = 0;
   let idRetries = 0;
   const HB_INTERVAL_MS = 4000;
   const HB_TIMEOUT_MS = 13000;
 
+  const mult = () => FLOORS[floorNum].mult;
+  const d = (n) => 1 + Math.floor(Math.random() * n);
+  const byId = (id) => players.find((x) => x.id === id);
+  const connectedPlayers = () => players.filter((p) => p.connected);
+
   // ================= boot / networking =================
 
   function start() {
     SFX.init();
-    startTicker((left) => { if (left <= 5 && left > 0) SFX.tick(); });
+    startTicker((left) => { if (left <= 5 && left > 0 && phase === "PICK") SFX.tick(); });
     document.body.classList.add("tv");
-    setApp(`<div class="screen"><div class="logo">FRIEND<span class="drip">SLOP</span></div>
-      <div class="status-note">Opening the slop kitchen…</div></div>`);
+    setApp(`<div class="screen"><div class="logo">SLOP<span class="drip">QUEST</span></div>
+      <div class="status-note">Unlocking the dungeon…</div></div>`);
     createPeer();
     // WebRTC can take 30s+ to notice a phone that died abruptly; heartbeat
     // instead so the game doesn't stall waiting on ghosts.
@@ -73,10 +77,9 @@ const Host = (() => {
         try { peer.destroy(); } catch (e) {}
         createPeer();
       } else if ((err.type === "network" || err.type === "server-error") && phase === "BOOT") {
-        setApp(`<div class="screen"><div class="logo">FRIEND<span class="drip">SLOP</span></div>
+        setApp(`<div class="screen"><div class="logo">SLOP<span class="drip">QUEST</span></div>
           <div class="err">Can't reach the matchmaking server. Check the TV's internet, then refresh.</div></div>`);
       }
-      // 'peer-unavailable' etc. from dead player conns: ignore
     });
   }
 
@@ -113,6 +116,10 @@ const Host = (() => {
     if (phase === "LOBBY") {
       players = players.filter((x) => x !== p);
     }
+    if (pendingChoice && pendingChoice.pid === p.id) {
+      // don't stall the show waiting on a dead phone
+      pendingChoice.resolve(null);
+    }
     renderTV();
     syncAll();
     checkEarlyAdvance();
@@ -126,15 +133,13 @@ const Host = (() => {
     if (!p) return;
     p.lastSeen = Date.now();
     if (!p.connected) {
-      // presumed dead but still talking: welcome back
       p.connected = true;
       renderTV(); sendView(p);
     }
     switch (m.t) {
       case "start": return onStart(p);
-      case "answer": return onAnswer(p, m);
-      case "vote": return onVote(p, m);
-      case "fvote": return onFinalVote(p, m);
+      case "pick": return onPick(p, m);
+      case "choice": return onChoice(p, m);
       case "again": return onAgain(p);
     }
   }
@@ -144,28 +149,33 @@ const Host = (() => {
     const avatar = AVATARS.includes(m.avatar) ? m.avatar : pickOne(AVATARS);
     if (!name) return sendRaw(conn, { t: "reject", reason: "Pick a name first." });
 
-    // Reconnect: match by secret key, else by name if that seat is empty.
     let p = players.find((x) => m.key && x.key === m.key);
     if (!p) p = players.find((x) => !x.connected && x.name.toLowerCase() === name.toLowerCase());
 
     if (p) {
       try { if (p.conn && p.conn !== conn) p.conn.close(); } catch (e) {}
       p.conn = conn; p.connected = true; p.lastSeen = Date.now();
+      if (phase === "PICK" && !p.hand) dealHand(p);
       sendRaw(conn, { t: "welcome", id: p.id, name: p.name, avatar: p.avatar, key: p.key, code });
       SFX.pop();
       renderTV(); syncAll();
       return;
     }
     if (phase !== "LOBBY") return sendRaw(conn, { t: "reject", reason: "Game already in progress. Catch the next one!" });
-    if (players.length >= MAX_PLAYERS) return sendRaw(conn, { t: "reject", reason: "Room's full (8 max). Someone has to watch." });
+    if (players.length >= MAX_PLAYERS) return sendRaw(conn, { t: "reject", reason: "Dungeon's full (8 max). Someone has to watch." });
     if (players.some((x) => x.name.toLowerCase() === name.toLowerCase()))
       return sendRaw(conn, { t: "reject", reason: "Name's taken. Be more original." });
+
+    const taken = new Set(players.map((x) => x.avatar));
+    const finalAvatar = !taken.has(avatar) ? avatar
+      : (shuffle(AVATARS).find((a) => !taken.has(a)) || avatar);
 
     p = {
       id: "p" + nextPlayerNum++,
       key: randomKey(),
-      name, avatar,
-      score: 0, lastRoundGain: 0,
+      name, avatar: finalAvatar,
+      gold: 0, hearts: MAX_HEARTS, pos: 0,
+      hand: null, pick: null,
       connected: true, conn, lastSeen: Date.now(),
     };
     players.push(p);
@@ -180,16 +190,47 @@ const Host = (() => {
 
   function onStart(p) {
     if (phase !== "LOBBY" || p !== vip()) return;
-    if (players.filter((x) => x.connected).length < MIN_PLAYERS) return;
+    if (connectedPlayers().length < MIN_PLAYERS) return;
     startGame();
   }
 
   function onAgain(p) {
     if (phase !== "WINNER" || p !== vip()) return;
     players = players.filter((x) => x.connected);
-    players.forEach((x) => { x.score = 0; x.lastRoundGain = 0; });
+    players.forEach((x) => { x.gold = 0; x.hearts = MAX_HEARTS; x.pos = 0; x.hand = null; x.pick = null; });
     phase = "LOBBY";
     renderTV(); syncAll();
+  }
+
+  function onPick(p, m) {
+    if (phase !== "PICK" || !p.hand || p.pick) return;
+    const idx = Number(m.idx);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= p.hand.length) return;
+    const card = p.hand[idx];
+    let target = null;
+    if (card.target) {
+      target = byId(String(m.target || ""));
+      if (!target || target === p) return;
+    }
+    p.pick = { idx, targetId: target ? target.id : null };
+    SFX.tick();
+    updatePanel();
+    sendView(p);
+    checkEarlyAdvance();
+  }
+
+  function onChoice(p, m) {
+    if (!pendingChoice || pendingChoice.pid !== p.id) return;
+    const opt = pendingChoice.spec.options.find((o) => o.id === m.optionId);
+    if (!opt) return;
+    pendingChoice.resolve(opt.id);
+  }
+
+  function checkEarlyAdvance() {
+    if (phase === "PICK") {
+      const elig = connectedPlayers().filter((p) => p.hand);
+      if (elig.length > 0 && elig.every((p) => p.pick)) lockPicks();
+    }
   }
 
   // ================= game flow =================
@@ -202,206 +243,346 @@ const Host = (() => {
   function secondsLeft() {
     return Math.max(0, Math.ceil((phaseEndsAt - Date.now()) / 1000));
   }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   function startGame() {
-    if (deck.length < MAX_PLAYERS * 2) deck = shuffle(PROMPTS);
-    if (finalDeck.length < 1) finalDeck = shuffle(FINAL_PROMPTS);
-    players.forEach((p) => { p.score = 0; p.lastRoundGain = 0; });
-    round = 0;
-    startRound();
+    players.forEach((p) => { p.gold = 0; });
+    floorNum = 0;
+    startFloor();
   }
 
-  function startRound() {
-    players.forEach((p) => { p.lastRoundGain = 0; });
+  function generateBoard() {
+    board = [];
+    for (let i = 0; i < BOARD_LEN; i++) {
+      if (i === 0) { board.push({ type: "start" }); continue; }
+      if (i === BOARD_LEN - 1) { board.push({ type: floorNum === FLOORS.length - 1 ? "throne" : "stairs" }); continue; }
+      if (i <= 2) { board.push({ type: "empty" }); continue; } // gentle on-ramp
+      const total = TILE_WEIGHTS.reduce((s, [, w]) => s + w, 0);
+      let roll = Math.random() * total;
+      let type = "empty";
+      for (const [t, w] of TILE_WEIGHTS) { roll -= w; if (roll <= 0) { type = t; break; } }
+      board.push({ type });
+    }
+  }
+
+  function startFloor() {
+    generateBoard();
+    players.forEach((p) => { p.pos = 0; p.hearts = MAX_HEARTS; p.hand = null; p.pick = null; });
+    turnInFloor = 0;
+    floorEnded = false;
+    finisher = null;
+    collapsed = false;
     phase = "INTRO";
     renderTV(); syncAll();
     SFX.reveal();
-    setPhaseTimer(INTRO_MS, () => (ROUNDS[round].mult === 3 ? beginFinalAnswer() : beginAnswering()));
+    setPhaseTimer(T.introMs, startTurn);
   }
 
-  function beginAnswering() {
-    const active = shuffle(players.filter((p) => p.connected));
-    const n = active.length;
-    clashes = [];
-    for (let i = 0; i < n; i++) {
-      if (deck.length === 0) deck = shuffle(PROMPTS);
-      clashes.push({
-        cid: `r${round}c${i}`,
-        prompt: deck.pop(),
-        entries: [
-          { pid: active[i].id, text: null },
-          { pid: active[(i + 1) % n].id, text: null },
-        ],
-        votes: {},
-      });
-    }
-    clashIdx = 0;
-    phase = "ANSWER";
+  function weightedCard(pool) {
+    const total = pool.reduce((s, c) => s + c.w, 0);
+    let roll = Math.random() * total;
+    for (const c of pool) { roll -= c.w; if (roll <= 0) return c; }
+    return pool[pool.length - 1];
+  }
+
+  function dealHand(p) {
+    p.hand = [weightedCard(MOVE_CARDS), weightedCard(CARDS), weightedCard(CARDS)];
+    p.pick = null;
+  }
+
+  function startTurn() {
+    turnInFloor++;
+    players.forEach((p) => { p.hand = null; p.pick = null; });
+    connectedPlayers().forEach(dealHand);
+    phase = "PICK";
+    setPhaseTimer(T.pickSeconds * 1000, lockPicks); // arm before rendering so views see the fresh deadline
     renderTV(); syncAll();
-    setPhaseTimer(ANSWER_SECONDS * 1000, endAnswering);
   }
 
-  function promptsLeftFor(p) {
-    return clashes
-      .filter((c) => c.entries.some((e) => e.pid === p.id && e.text === null))
-      .map((c) => ({ cid: c.cid, prompt: c.prompt }));
-  }
-
-  function onAnswer(p, m) {
-    const text = String(m.text || "").trim().slice(0, 150);
-    if (!text) return;
-    if (phase === "ANSWER") {
-      const c = clashes.find((x) => x.cid === m.cid);
-      if (!c) return;
-      const entry = c.entries.find((e) => e.pid === p.id && e.text === null);
-      if (!entry) return;
-      entry.text = text;
-      renderTV();
-      sendView(p);
-      checkEarlyAdvance();
-    } else if (phase === "FANSWER") {
-      const a = fAnswers.find((x) => x.pid === p.id && x.text === null);
-      if (!a) return;
-      a.text = text;
-      renderTV();
-      sendView(p);
-      checkEarlyAdvance();
-    }
-  }
-
-  function endAnswering() {
-    if (phase !== "ANSWER") return;
+  function lockPicks() {
+    if (phase !== "PICK") return;
     clearTimeout(phaseTimer);
-    clashes.forEach((c) => c.entries.forEach((e) => { if (e.text === null) e.text = pickOne(SLOP_EXCUSES); }));
-    beginClash(0);
+    players.forEach((p) => {
+      if (p.hand && !p.pick) p.pick = { idx: 0, targetId: null }; // slot 0 is always a move
+    });
+    phase = "RESOLVE";
+    renderTV(); syncAll();
+    runResolve();
   }
 
-  function beginClash(i) {
-    clashIdx = i;
-    phase = "VOTE";
-    lastReveal = null;
-    const c = clashes[clashIdx];
-    c.votes = {};
-    renderTV(); syncAll();
-    SFX.pop();
-    if (eligibleVoters(c).length === 0) {
-      setPhaseTimer(3000, revealClash); // nobody left to vote; show and move on
+  async function runResolve() {
+    const token = ++resolveToken;
+    const order = shuffle(players.filter((p) => p.pick));
+    for (const p of order) {
+      if (token !== resolveToken || floorEnded) break;
+      await doPlayerStep(p, token);
+      if (token !== resolveToken) return;
+    }
+    if (token !== resolveToken) return;
+    await sleep(T.stepMs / 2);
+    if (token !== resolveToken) return;
+    if (floorEnded || turnInFloor >= TURN_CAP) {
+      if (!floorEnded) { collapsed = true; }
+      endFloor();
     } else {
-      setPhaseTimer(VOTE_SECONDS * 1000, revealClash);
+      startTurn();
     }
   }
 
-  function eligibleVoters(c) {
-    const authorIds = c.entries.map((e) => e.pid);
-    return players.filter((p) => p.connected && !authorIds.includes(p.id));
-  }
-
-  function onVote(p, m) {
-    if (phase !== "VOTE") return;
-    const c = clashes[clashIdx];
-    if (!c || m.cid !== c.cid) return;
-    if (c.entries.some((e) => e.pid === p.id)) return; // no voting for yourself
-    if (c.votes[p.id] !== undefined) return;
-    const pick = m.pick === 1 ? 1 : 0;
-    c.votes[p.id] = pick;
-    SFX.tick();
-    renderTV();
-    sendView(p);
-    checkEarlyAdvance();
-  }
-
-  function revealClash() {
-    clearTimeout(phaseTimer);
-    if (phase !== "VOTE") return;
-    phase = "REVEAL";
-    const c = clashes[clashIdx];
-    const mult = ROUNDS[round].mult;
-    const counts = [0, 0];
-    Object.values(c.votes).forEach((v) => counts[v]++);
-    const total = counts[0] + counts[1];
-    const results = c.entries.map((e, i) => {
-      const p = players.find((x) => x.id === e.pid);
-      let pts = counts[i] * 100 * mult;
-      let winner = false, sloplock = false;
-      if (total > 0 && counts[i] > counts[1 - i]) {
-        winner = true;
-        pts += 250 * mult;
-        if (counts[1 - i] === 0 && total >= 2) { sloplock = true; pts += 250 * mult; }
-      }
-      if (p) { p.score += pts; p.lastRoundGain += pts; }
-      return { ...e, player: p, count: counts[i], pts, winner, sloplock };
-    });
-    lastReveal = { clash: c, results, total, tie: total > 0 && counts[0] === counts[1] };
-    renderTV(); syncAll();
-    if (results.some((r) => r.sloplock)) SFX.sloplock(); else SFX.reveal();
-    setPhaseTimer(REVEAL_MS, () => {
-      if (clashIdx + 1 < clashes.length) beginClash(clashIdx + 1);
-      else showScores();
-    });
-  }
-
-  function showScores() {
-    phase = "SCORES";
-    renderTV(); syncAll();
-    setPhaseTimer(SCORES_MS, () => { round++; startRound(); });
-  }
-
-  // ----- final round -----
-
-  function beginFinalAnswer() {
-    if (finalDeck.length === 0) finalDeck = shuffle(FINAL_PROMPTS);
-    fPrompt = finalDeck.pop();
-    fAnswers = players.filter((p) => p.connected).map((p, i) => ({ aid: "a" + i, pid: p.id, text: null }));
-    fVotes = {};
-    fResults = null;
-    phase = "FANSWER";
-    renderTV(); syncAll();
-    setPhaseTimer(FINAL_ANSWER_SECONDS * 1000, endFinalAnswer);
-  }
-
-  function endFinalAnswer() {
-    if (phase !== "FANSWER") return;
-    clearTimeout(phaseTimer);
-    fAnswers.forEach((a) => { if (a.text === null) a.text = pickOne(SLOP_EXCUSES); });
-    fAnswers = shuffle(fAnswers);
-    phase = "FVOTE";
-    renderTV(); syncAll();
+  async function doPlayerStep(p, token) {
+    const card = p.hand[p.pick.idx];
+    banner(`${p.avatar} <b>${esc(p.name)}</b> plays ${card.emoji} <b>${card.name}</b>`);
     SFX.pop();
-    setPhaseTimer(FVOTE_SECONDS * 1000, revealFinal);
+    await sleep(T.stepMs);
+    if (token !== resolveToken) return;
+
+    if (card.kind === "move") {
+      await movePlayer(p, card.value, token, 0);
+    } else if (card.kind === "swap") {
+      const t = byId(p.pick.targetId);
+      if (t && t !== p) {
+        [p.pos, t.pos] = [t.pos, p.pos];
+        banner(`🔁 ${p.avatar} <b>${esc(p.name)}</b> swaps bodies with ${t.avatar} <b>${esc(t.name)}</b>! Gross!`);
+        SFX.reveal();
+        placePawns();
+      }
+      await sleep(T.stepMs);
+    } else if (card.kind === "yoink") {
+      const t = byId(p.pick.targetId);
+      if (t && t !== p) {
+        const amt = Math.min(t.gold, 12 * mult());
+        t.gold -= amt; p.gold += amt;
+        banner(amt > 0
+          ? `🫳 ${p.avatar} <b>${esc(p.name)}</b> yoinks <b>${amt} gold</b> from ${t.avatar} <b>${esc(t.name)}</b>!`
+          : `🫳 ${p.avatar} <b>${esc(p.name)}</b> shakes ${t.avatar} <b>${esc(t.name)}</b> down… for nothing. Broke.`);
+        SFX.coin();
+        updatePanel();
+      }
+      await sleep(T.stepMs);
+    } else if (card.kind === "shove") {
+      const t = byId(p.pick.targetId);
+      if (t && t !== p) {
+        t.pos = Math.max(0, t.pos - 3);
+        banner(`🥾 ${p.avatar} <b>${esc(p.name)}</b> shoves ${t.avatar} <b>${esc(t.name)}</b> back 3 tiles!`);
+        SFX.hurt();
+        placePawns();
+      }
+      await sleep(T.stepMs);
+    }
   }
 
-  function onFinalVote(p, m) {
-    if (phase !== "FVOTE") return;
-    const a = fAnswers.find((x) => x.aid === m.aid);
-    if (!a || a.pid === p.id) return;
-    const mine = fVotes[p.id] || (fVotes[p.id] = []);
-    if (mine.length >= 2 || mine.includes(m.aid)) return;
-    mine.push(m.aid);
-    SFX.tick();
-    renderTV();
-    sendView(p);
-    checkEarlyAdvance();
+  async function movePlayer(p, n, token, depth) {
+    for (let i = 0; i < n; i++) {
+      p.pos = Math.min(p.pos + 1, BOARD_LEN - 1);
+      placePawns();
+      SFX.tick();
+      await sleep(T.hopMs);
+      if (token !== resolveToken) return;
+      if (p.pos === BOARD_LEN - 1) break;
+    }
+    await tileEffect(p, token, depth);
   }
 
-  function revealFinal() {
-    clearTimeout(phaseTimer);
-    if (phase !== "FVOTE") return;
-    phase = "FREVEAL";
-    const mult = ROUNDS[round].mult;
-    const counts = {};
-    Object.values(fVotes).flat().forEach((aid) => { counts[aid] = (counts[aid] || 0) + 1; });
-    fResults = fAnswers
-      .map((a) => {
-        const p = players.find((x) => x.id === a.pid);
-        const c = counts[a.aid] || 0;
-        const pts = c * 100 * mult;
-        if (p) { p.score += pts; p.lastRoundGain += pts; }
-        return { ...a, player: p, count: c, pts };
-      })
-      .sort((x, y) => y.count - x.count);
+  async function tileEffect(p, token, depth) {
+    if (token !== resolveToken) return;
+    const tile = board[p.pos];
+    const m = mult();
+    switch (tile.type) {
+      case "empty": {
+        banner(`▫️ ${pickOne(FLAVOR_EMPTY)}`);
+        await sleep(T.stepMs);
+        break;
+      }
+      case "treasure": {
+        const g = (10 + d(15)) * m;
+        p.gold += g;
+        banner(`💰 ${p.avatar} <b>${esc(p.name)}</b> scoops up <b>${g} gold</b>!`);
+        SFX.coin();
+        updatePanel();
+        await sleep(T.stepMs);
+        break;
+      }
+      case "lucky": {
+        const g = d(6) * 8 * m;
+        p.gold += g;
+        banner(`🍀 The shrine likes ${p.avatar} <b>${esc(p.name)}</b>: <b>+${g} gold</b>!`);
+        SFX.coin();
+        updatePanel();
+        await sleep(T.stepMs);
+        break;
+      }
+      case "trap": {
+        banner(`💀 ${p.avatar} <b>${esc(p.name)}</b> steps on a trap!`);
+        SFX.hurt();
+        await sleep(T.stepMs);
+        await loseHeart(p, token);
+        break;
+      }
+      case "portal": {
+        const shift = d(7) - 3; // -2..+4
+        if (shift === 0) {
+          banner(`🌀 The portal sniffs ${p.avatar} <b>${esc(p.name)}</b>… and fizzles.`);
+          await sleep(T.stepMs);
+        } else {
+          banner(`🌀 A portal grabs ${p.avatar} <b>${esc(p.name)}</b> and spits them ${Math.abs(shift)} tile${Math.abs(shift) === 1 ? "" : "s"} ${shift > 0 ? "forward" : "back"}!`);
+          SFX.reveal();
+          await sleep(T.stepMs);
+          if (token !== resolveToken) return;
+          if (shift > 0 && depth < 2) {
+            await movePlayer(p, shift, token, depth + 1);
+          } else {
+            p.pos = Math.max(0, Math.min(BOARD_LEN - 1, p.pos + shift));
+            placePawns();
+            await sleep(T.stepMs / 2);
+          }
+        }
+        break;
+      }
+      case "monster": {
+        const tier = floorNum + (p.pos > BOARD_LEN * 0.6 ? 1 : 0);
+        const mon = pickOne(MONSTERS[floorNum]);
+        const pr = d(6) + 2, mr = d(6) + tier;
+        banner(`👹 ${p.avatar} <b>${esc(p.name)}</b> runs into <b>${esc(mon)}</b>!`);
+        SFX.dice();
+        await sleep(T.stepMs);
+        if (token !== resolveToken) return;
+        if (pr >= mr) {
+          const g = (20 + d(15)) * m;
+          p.gold += g;
+          banner(`⚔️ Rolls ${pr} vs ${mr} — <b>${esc(p.name)}</b> wins and loots <b>${g} gold</b>!`);
+          SFX.coin();
+          updatePanel();
+          await sleep(T.stepMs);
+        } else {
+          banner(`⚔️ Rolls ${pr} vs ${mr} — ${esc(mon)} wins! ${p.avatar} <b>${esc(p.name)}</b> flees 2 tiles back…`);
+          SFX.hurt();
+          p.pos = Math.max(0, p.pos - 2);
+          placePawns();
+          await sleep(T.stepMs);
+          await loseHeart(p, token);
+        }
+        break;
+      }
+      case "duel": {
+        const others = players.filter((x) => x !== p);
+        if (others.length === 0) break;
+        others.sort((a, b) => Math.abs(a.pos - p.pos) - Math.abs(b.pos - p.pos));
+        const foe = others[0];
+        banner(`⚔️ DUEL! ${p.avatar} <b>${esc(p.name)}</b> vs ${foe.avatar} <b>${esc(foe.name)}</b>!`);
+        SFX.dice();
+        await sleep(T.stepMs);
+        if (token !== resolveToken) return;
+        let r1 = d(6), r2 = d(6);
+        while (r1 === r2) { r1 = d(6); r2 = d(6); }
+        const [winner, loser] = r1 > r2 ? [p, foe] : [foe, p];
+        const pot = Math.min(loser.gold, 15 * m);
+        loser.gold -= pot; winner.gold += pot;
+        banner(`🎲 ${r1} vs ${r2} — ${winner.avatar} <b>${esc(winner.name)}</b> wins${pot > 0 ? ` and takes <b>${pot} gold</b>` : ", but the loser is broke"}!`);
+        SFX.coin();
+        updatePanel();
+        await sleep(T.stepMs);
+        break;
+      }
+      case "chest": {
+        banner(`🎁 ${p.avatar} <b>${esc(p.name)}</b> finds a dusty chest… everyone watch them decide.`);
+        await sleep(T.stepMs / 2);
+        if (token !== resolveToken) return;
+        const sure = 12 * m;
+        const picked = await askChoice(p, {
+          title: "A dusty chest!",
+          options: [
+            { id: "sure", label: `🪙 Take the sure ${sure} gold`, desc: "Boring. Safe. Fine." },
+            { id: "myst", label: "❓ Open the mystery latch", desc: "Could be riches. Could be teeth." },
+          ],
+        }, T.choiceSeconds, "sure", token);
+        if (token !== resolveToken) return;
+        if (picked === "myst") {
+          const roll = Math.random();
+          if (roll < 0.4) {
+            const g = (25 + d(25)) * m;
+            p.gold += g;
+            banner(`🎁 JACKPOT! The latch clicks — <b>${g} gold</b> for ${p.avatar} <b>${esc(p.name)}</b>!`);
+            SFX.sloplock();
+            updatePanel();
+          } else if (roll < 0.7) {
+            banner(`🎁 The chest contains… dust. Centuries of premium dust.`);
+          } else {
+            banner(`🎁 The chest contains TEETH. It bites ${p.avatar} <b>${esc(p.name)}</b>!`);
+            SFX.hurt();
+            await sleep(T.stepMs);
+            await loseHeart(p, token);
+            break;
+          }
+        } else {
+          p.gold += sure;
+          banner(`🪙 ${p.avatar} <b>${esc(p.name)}</b> takes the sure <b>${sure} gold</b>. Coward. Smart, though.`);
+          SFX.coin();
+          updatePanel();
+        }
+        await sleep(T.stepMs);
+        break;
+      }
+      case "stairs":
+      case "throne": {
+        floorEnded = true;
+        finisher = p;
+        const bonus = FLOORS[floorNum].finishBonus;
+        p.gold += bonus;
+        banner(tile.type === "throne"
+          ? `👑 ${p.avatar} <b>${esc(p.name)}</b> PLOPS ONTO THE SLOP THRONE! <b>+${bonus} gold</b>!`
+          : `🪜 ${p.avatar} <b>${esc(p.name)}</b> reaches the stairs first! <b>+${bonus} gold</b> — floor over!`);
+        SFX.fanfare();
+        updatePanel();
+        await sleep(T.stepMs * 1.5);
+        break;
+      }
+    }
+  }
+
+  async function loseHeart(p, token) {
+    p.hearts--;
+    updatePanel();
+    if (p.hearts > 0) {
+      banner(`💔 ${p.avatar} <b>${esc(p.name)}</b> loses a heart! ${"❤️".repeat(p.hearts)} left.`);
+      await sleep(T.stepMs);
+      return;
+    }
+    const fine = Math.min(p.gold, 25 * mult());
+    p.gold -= fine;
+    p.hearts = MAX_HEARTS;
+    p.pos = 0;
+    banner(`☠️ ${p.avatar} <b>${esc(p.name)}</b> is DOWNED — ${pickOne(FLAVOR_DOWNED)}${fine > 0 ? ` (<b>−${fine} gold</b>)` : ""}!`);
+    SFX.hurt();
+    placePawns();
+    updatePanel();
+    await sleep(T.stepMs * 1.2);
+  }
+
+  function askChoice(p, spec, seconds, defaultId, token) {
+    if (!p.connected) return Promise.resolve(defaultId);
+    return new Promise((res) => {
+      const done = (v) => {
+        if (pendingChoice && pendingChoice.pid === p.id) pendingChoice = null;
+        sendView(p);
+        res(v === null ? defaultId : v);
+      };
+      pendingChoice = { pid: p.id, spec, endsAt: Date.now() + seconds * 1000, resolve: done };
+      sendView(p);
+      setTimeout(() => {
+        if (token !== resolveToken) return;
+        if (pendingChoice && pendingChoice.pid === p.id) done(defaultId);
+      }, seconds * 1000);
+    });
+  }
+
+  function endFloor() {
+    phase = "FLOOR_END";
     renderTV(); syncAll();
-    SFX.reveal();
-    setPhaseTimer(FREVEAL_MS, showWinner);
+    setPhaseTimer(T.floorEndMs, () => {
+      floorNum++;
+      if (floorNum < FLOORS.length) startFloor();
+      else showWinner();
+    });
   }
 
   function showWinner() {
@@ -414,89 +595,48 @@ const Host = (() => {
     }, 2500);
   }
 
-  // ----- early phase advancement -----
-
-  function checkEarlyAdvance() {
-    if (phase === "ANSWER") {
-      const waiting = clashes.some((c) =>
-        c.entries.some((e) => {
-          const p = players.find((x) => x.id === e.pid);
-          return e.text === null && p && p.connected;
-        })
-      );
-      if (!waiting) endAnswering();
-    } else if (phase === "VOTE") {
-      const c = clashes[clashIdx];
-      const elig = eligibleVoters(c);
-      if (elig.length > 0 && elig.every((p) => c.votes[p.id] !== undefined)) revealClash();
-    } else if (phase === "FANSWER") {
-      const waiting = fAnswers.some((a) => {
-        const p = players.find((x) => x.id === a.pid);
-        return a.text === null && p && p.connected;
-      });
-      if (!waiting) endFinalAnswer();
-    } else if (phase === "FVOTE") {
-      const elig = players.filter((p) => p.connected);
-      if (elig.length > 0 && elig.every((p) => (fVotes[p.id] || []).length >= 2)) revealFinal();
-    }
+  function standings() {
+    return [...players].sort((a, b) => b.gold - a.gold || b.pos - a.pos);
   }
 
   // ================= per-player phone views =================
 
   function viewFor(p) {
-    const base = { code, name: p.name, avatar: p.avatar, score: p.score };
+    const rank = standings().indexOf(p) + 1;
+    const base = { code, name: p.name, avatar: p.avatar, gold: p.gold, hearts: p.hearts, rank };
     switch (phase) {
       case "LOBBY": {
-        const isVip = p === vip();
-        return { ...base, screen: "lobby", isVip,
-          canStart: players.filter((x) => x.connected).length >= MIN_PLAYERS,
+        return { ...base, screen: "lobby", isVip: p === vip(),
+          canStart: connectedPlayers().length >= MIN_PLAYERS,
           players: players.map((x) => ({ name: x.name, avatar: x.avatar })) };
       }
-      case "INTRO":
-        return { ...base, screen: "wait", big: "🫧", msg: `Round ${ROUNDS[round].n}: ${ROUNDS[round].title}` };
-      case "ANSWER": {
-        const left = promptsLeftFor(p);
-        if (left.length === 0) return { ...base, screen: "wait", big: "🍳", msg: "Slop submitted. Waiting on the slowpokes…" };
-        return { ...base, screen: "answer", prompts: left, seconds: secondsLeft() };
+      case "INTRO": {
+        const f = FLOORS[floorNum];
+        return { ...base, screen: "wait", big: f.emoji, msg: `Floor ${floorNum + 1}: ${f.name} — gold ×${f.mult}` };
       }
-      case "VOTE": {
-        const c = clashes[clashIdx];
-        if (c.entries.some((e) => e.pid === p.id))
-          return { ...base, screen: "wait", big: "😬", msg: "That's YOUR slop up there. Look natural." };
-        if (c.votes[p.id] !== undefined)
-          return { ...base, screen: "wait", big: "🗳️", msg: "Vote's in. Democracy is beautiful." };
-        return { ...base, screen: "vote", cid: c.cid, prompt: c.prompt,
-          options: c.entries.map((e) => e.text), seconds: secondsLeft() };
+      case "PICK": {
+        if (!p.hand) return { ...base, screen: "wait", big: "🪑", msg: "You'll be dealt in next turn." };
+        if (p.pick) return { ...base, screen: "wait", big: "🔒", msg: "Locked in. Watch the TV and act innocent." };
+        return { ...base, screen: "pick", seconds: secondsLeft(),
+          turn: turnInFloor, turnCap: TURN_CAP, pos: p.pos, boardLen: BOARD_LEN,
+          hand: p.hand.map((c) => ({ name: c.name, emoji: c.emoji, desc: c.desc, target: !!c.target })),
+          others: players.filter((x) => x !== p).map((x) => ({ id: x.id, name: x.name, avatar: x.avatar, pos: x.pos, gold: x.gold })) };
       }
-      case "REVEAL":
-        return { ...base, screen: "wait", big: "👀", msg: "Results on the TV!" };
-      case "SCORES": {
-        const rank = [...players].sort((a, b) => b.score - a.score).indexOf(p) + 1;
-        return { ...base, screen: "wait", big: rank === 1 ? "👑" : "📊",
-          msg: `You're in ${ordinal(rank)} place with ${p.score} points.` };
+      case "RESOLVE": {
+        if (pendingChoice && pendingChoice.pid === p.id)
+          return { ...base, screen: "choice", title: pendingChoice.spec.title,
+            options: pendingChoice.spec.options,
+            seconds: Math.max(0, Math.ceil((pendingChoice.endsAt - Date.now()) / 1000)) };
+        return { ...base, screen: "wait", big: "👀", msg: "Watch the TV!" };
       }
-      case "FANSWER": {
-        const a = fAnswers.find((x) => x.pid === p.id);
-        if (!a) return { ...base, screen: "wait", big: "🍿", msg: "You're a spectator for the final. Enjoy the show." };
-        if (a.text !== null) return { ...base, screen: "wait", big: "🍳", msg: "Final slop submitted. No taksies backsies." };
-        return { ...base, screen: "answer", prompts: [{ cid: "final", prompt: fPrompt }],
-          seconds: secondsLeft(), final: true };
+      case "FLOOR_END": {
+        return { ...base, screen: "wait", big: "🪜",
+          msg: `Floor ${floorNum + 1} done. You're ${ordinal(rank)} with ${p.gold} gold.` };
       }
-      case "FVOTE": {
-        const mine = fVotes[p.id] || [];
-        const opts = fAnswers.filter((a) => a.pid !== p.id);
-        if (mine.length >= 2 || opts.length === 0)
-          return { ...base, screen: "wait", big: "🗳️", msg: "Votes cast. May the best slop win." };
-        return { ...base, screen: "fvote", prompt: fPrompt, votesLeft: 2 - mine.length,
-          picked: mine, options: opts.map((a) => ({ aid: a.aid, text: a.text })), seconds: secondsLeft() };
-      }
-      case "FREVEAL":
-        return { ...base, screen: "wait", big: "🥁", msg: "Final results on the TV!" };
       case "WINNER": {
-        const sorted = [...players].sort((a, b) => b.score - a.score);
-        const rank = sorted.indexOf(p) + 1;
+        const s = standings();
         return { ...base, screen: "winner", isVip: p === vip(), rank,
-          champ: sorted[0] ? { name: sorted[0].name, avatar: sorted[0].avatar } : null };
+          champ: s[0] ? { name: s[0].name, avatar: s[0].avatar, gold: s[0].gold } : null };
       }
     }
     return { ...base, screen: "wait", big: "🫠", msg: "…" };
@@ -512,24 +652,14 @@ const Host = (() => {
   function renderTV() {
     switch (phase) {
       case "LOBBY": return renderLobby();
-      case "INTRO": return renderIntro();
-      case "ANSWER": return renderAnswerWait(false);
-      case "FANSWER": return renderAnswerWait(true);
-      case "VOTE": return renderClash(false);
-      case "REVEAL": return renderClash(true);
-      case "SCORES": return renderScores(`SCORES AFTER ROUND ${ROUNDS[round].n}`);
-      case "FVOTE": return renderFinalVote(false);
-      case "FREVEAL": return renderFinalVote(true);
+      case "INTRO": return renderFloorIntro();
+      case "PICK": return renderBoardScreen();
+      case "RESOLVE": return renderBoardScreen();
+      case "FLOOR_END": return renderStandings(collapsed
+        ? `🪨 THE FLOOR COLLAPSES! STANDINGS AFTER FLOOR ${floorNum + 1}`
+        : `STANDINGS AFTER FLOOR ${floorNum + 1}`);
       case "WINNER": return renderWinner();
     }
-  }
-
-  function chipHtml(p, extra = "") {
-    return `<div class="chip ${p.connected ? "" : "gone"} ${extra}">
-      <span class="em">${p.avatar}</span><span>${esc(p.name)}</span>
-      ${p === vip() && phase === "LOBBY" ? '<span class="tag">VIP</span>' : ""}
-      ${extra.includes("done") ? '<span class="check">✔</span>' : ""}
-    </div>`;
   }
 
   function joinUrl() {
@@ -538,8 +668,8 @@ const Host = (() => {
 
   function renderLobby() {
     setApp(`<div class="screen">
-      <div class="logo">FRIEND<span class="drip">SLOP</span></div>
-      <div class="tagline">a party game for your worst friends</div>
+      <div class="logo">SLOP<span class="drip">QUEST</span></div>
+      <div class="tagline">a chaotic dungeon board game for your worst friends</div>
       <div class="join-row">
         <div class="join-info">
           <div class="field-label">go to</div>
@@ -549,9 +679,13 @@ const Host = (() => {
         </div>
         <div id="qr"></div>
       </div>
-      <div class="player-grid">${players.map((p) => chipHtml(p)).join("") ||
+      <div class="player-grid">${players.map((p) => `
+        <div class="chip ${p.connected ? "" : "gone"}">
+          <span class="em">${p.avatar}</span><span>${esc(p.name)}</span>
+          ${p === vip() ? '<span class="tag">VIP</span>' : ""}
+        </div>`).join("") ||
         '<div class="status-note">Nobody yet. Phones out, cowards.</div>'}</div>
-      <div class="status-note">${players.filter((p) => p.connected).length >= MIN_PLAYERS
+      <div class="status-note">${connectedPlayers().length >= MIN_PLAYERS
         ? `👑 ${esc(vip()?.name || "the VIP")} can hit START on their phone!`
         : `Need ${MIN_PLAYERS}–${MAX_PLAYERS} players to start.`}</div>
     </div>`);
@@ -568,126 +702,145 @@ const Host = (() => {
     } catch (e) { $("#qr").style.display = "none"; }
   }
 
-  function renderIntro() {
-    const r = ROUNDS[round];
+  function renderFloorIntro() {
+    const f = FLOORS[floorNum];
     setApp(`<div class="screen" style="justify-content:center; min-height:80dvh">
-      <div class="round-sub headline" style="font-size:1.6rem">ROUND ${r.n}</div>
-      <div class="round-banner">${r.title}</div>
-      <div class="round-sub">${r.sub}</div>
-      <div class="mult">POINTS ×${r.mult}</div>
+      <div class="round-sub headline" style="font-size:1.6rem">FLOOR ${floorNum + 1} OF ${FLOORS.length}</div>
+      <div class="round-banner">${f.emoji} ${f.name}</div>
+      <div class="round-sub">${f.desc}</div>
+      <div class="mult">GOLD ×${f.mult}</div>
     </div>`);
   }
 
-  function renderAnswerWait(isFinal) {
-    const done = (p) => {
-      if (!isFinal) return promptsLeftFor(p).length === 0;
-      const a = fAnswers.find((x) => x.pid === p.id);
-      return !a || a.text !== null;
-    };
-    setApp(`<div class="screen">
-      <div class="logo-sm">FRIEND<span style="color:var(--pink)">SLOP</span></div>
-      ${isFinal ? `<div class="prompt-card">${esc(fPrompt)}</div>` : ""}
-      <div class="round-banner" style="font-size:clamp(1.6rem,4vw,3rem)">
-        ${isFinal ? "ANSWER THE FINAL PROMPT" : "ANSWER YOUR PROMPTS"}</div>
-      <div class="round-sub">Eyes on your own phone. This is a test of character you will fail.</div>
-      ${timerHtml(secondsLeft())}
-      <div class="player-grid">
-        ${players.map((p) => chipHtml(p, done(p) ? "done" : "")).join("")}
+  function tileCoords(i) {
+    const row = Math.floor(i / BOARD_COLS);
+    let col = i % BOARD_COLS;
+    if (row % 2 === 1) col = BOARD_COLS - 1 - col;
+    return { row, col };
+  }
+
+  function boardHtml() {
+    // Size the grid to fit the screen: cap width so rows*tile fits the height.
+    const style = `grid-template-columns:repeat(${BOARD_COLS},1fr);` +
+      `max-width:min(100%, calc((100dvh - 250px) * ${BOARD_COLS} / ${BOARD_ROWS}))`;
+    return `<div class="board" id="board" style="${style}">
+      ${board.map((t, i) => {
+        const { row, col } = tileCoords(i);
+        return `<div class="tile t-${t.type}" data-i="${i}" style="grid-row:${row + 1};grid-column:${col + 1}">
+          <span class="tem">${TILE_INFO[t.type].emoji}</span>
+        </div>`;
+      }).join("")}
+      <div class="pawnlayer" id="pawns">
+        ${players.map((p) => `<div class="pawn ${p.connected ? "" : "pgone"}" data-p="${p.id}">${p.avatar}</div>`).join("")}
+      </div>
+    </div>`;
+  }
+
+  function panelHtml() {
+    const s = standings();
+    return s.map((p) => `
+      <div class="side-row ${p.connected ? "" : "gone"}">
+        <span class="em">${p.avatar}</span>
+        <span class="nm">${esc(p.name)}</span>
+        <span class="spacer"></span>
+        ${phase === "PICK" ? `<span class="pickstate">${p.pick ? "✅" : (p.hand ? "🤔" : "")}</span>` : ""}
+        <span class="hearts">${"❤️".repeat(Math.max(0, p.hearts))}</span>
+        <span class="goldv">🪙${p.gold}</span>
+      </div>`).join("");
+  }
+
+  function renderBoardScreen() {
+    const f = FLOORS[floorNum];
+    setApp(`<div class="screen" style="max-width:1400px">
+      <div class="boardhead">
+        <span class="logo-sm">SLOP<span style="color:var(--pink)">QUEST</span></span>
+        <span class="headline floorname">${f.emoji} ${f.name} · TURN ${turnInFloor}/${TURN_CAP} · GOLD ×${f.mult}</span>
+        ${phase === "PICK" ? timerHtml(secondsLeft()) : '<span class="timer" style="visibility:hidden">0</span>'}
+      </div>
+      <div class="gamewrap">
+        <div class="board-col">
+          ${boardHtml()}
+          <div class="banner" id="banner">${phase === "PICK" ? "📱 PICK YOUR CARDS — sneaky choices welcome" : lastBanner}</div>
+        </div>
+        <div class="side" id="side">${panelHtml()}</div>
       </div>
     </div>`);
+    requestAnimationFrame(placePawns);
   }
 
-  function renderClash(reveal) {
-    const c = clashes[clashIdx];
-    const r = ROUNDS[round];
-    const elig = eligibleVoters(c);
-    const votedAvatars = (idx) =>
-      Object.entries(c.votes).filter(([, v]) => v === idx)
-        .map(([pid]) => players.find((p) => p.id === pid))
-        .filter(Boolean).map((p) => `<span class="em">${p.avatar}</span>`).join("");
-    const card = (i) => {
-      const res = lastReveal?.results[i];
-      return `<div class="answer-card ${reveal && res?.winner ? "winner" : ""}">
-        <div class="atext">${esc(c.entries[i].text ?? "…")}</div>
-        ${reveal ? `
-          <div class="votes">${votedAvatars(i)}</div>
-          <div class="author">— ${res?.player ? esc(res.player.avatar + " " + res.player.name) : "???"}</div>
-          <div class="pts">+${res?.pts ?? 0}</div>
-          ${res?.sloplock ? '<div class="sloplock">SLOPLOCK!</div>' : ""}
-        ` : ""}
-      </div>`;
-    };
-    setApp(`<div class="screen">
-      <div class="round-sub headline">ROUND ${r.n} · SLOP ${clashIdx + 1} OF ${clashes.length} · ×${r.mult}</div>
-      <div class="prompt-card">${esc(c.prompt)}</div>
-      <div class="clash-answers">${card(0)}<div class="vs">VS</div>${card(1)}</div>
-      ${reveal
-        ? (lastReveal?.total === 0
-            ? '<div class="fade-note">Zero votes. Devastating for everyone involved.</div>'
-            : lastReveal?.tie ? '<div class="fade-note">A tie. The mush is evenly split.</div>' : "")
-        : `<div class="vote-progress">VOTE ON YOUR PHONES — ${Object.keys(c.votes).length}/${elig.length} in</div>
-           ${timerHtml(secondsLeft())}`}
-    </div>`);
+  function banner(html) {
+    lastBanner = html;
+    const el = $("#banner");
+    if (el) {
+      el.innerHTML = html;
+      el.classList.remove("bpop");
+      void el.offsetWidth; // restart animation
+      el.classList.add("bpop");
+    }
   }
 
-  function renderScores(title) {
-    const sorted = [...players].sort((a, b) => b.score - a.score);
-    const max = Math.max(1, sorted[0]?.score || 1);
+  function updatePanel() {
+    const el = $("#side");
+    if (el) el.innerHTML = panelHtml();
+  }
+
+  function placePawns() {
+    const boardEl = $("#board");
+    if (!boardEl) return;
+    const bRect = boardEl.getBoundingClientRect();
+    const groups = {};
+    players.forEach((p) => { (groups[p.pos] = groups[p.pos] || []).push(p); });
+    players.forEach((p) => {
+      const tile = boardEl.querySelector(`[data-i="${p.pos}"]`);
+      const pawn = boardEl.querySelector(`[data-p="${p.id}"]`);
+      if (!tile || !pawn) return;
+      const tRect = tile.getBoundingClientRect();
+      const sibs = groups[p.pos];
+      const k = sibs.indexOf(p), n = sibs.length;
+      const spread = Math.min(tRect.width * 0.22, 18);
+      const ox = n > 1 ? (k - (n - 1) / 2) * spread : 0;
+      const oy = n > 1 ? (k % 2 === 0 ? -4 : 4) : 0;
+      pawn.style.left = (tRect.left - bRect.left + tRect.width / 2 + ox - pawn.offsetWidth / 2) + "px";
+      pawn.style.top = (tRect.top - bRect.top + tRect.height / 2 + oy - pawn.offsetHeight / 2) + "px";
+    });
+  }
+  window.addEventListener("resize", () => { if (phase === "PICK" || phase === "RESOLVE") placePawns(); });
+
+  function renderStandings(title) {
+    const s = standings();
+    const max = Math.max(1, s[0]?.gold || 1);
     setApp(`<div class="screen">
       <div class="round-banner" style="font-size:clamp(1.8rem,4vw,3.2rem)">${title}</div>
-      <div class="board">
-        ${sorted.map((p, i) => `
-          <div class="board-row ${i === 0 ? "first" : ""}" style="animation-delay:${(sorted.length - 1 - i) * 0.25}s">
+      ${finisher ? `<div class="round-sub">${finisher.avatar} ${esc(finisher.name)} hit the ${floorNum === FLOORS.length - 1 ? "throne" : "stairs"} first (+${FLOORS[floorNum].finishBonus})</div>` : ""}
+      <div class="board-list">
+        ${s.map((p, i) => `
+          <div class="board-row ${i === 0 ? "first" : ""}" style="animation-delay:${(s.length - 1 - i) * 0.22}s">
             <span class="em">${p.avatar}</span><span class="nm">${esc(p.name)}</span>
-            <div class="barwrap"><div class="bar" style="width:${Math.round((p.score / max) * 100)}%"></div></div>
-            <span class="delta">${p.lastRoundGain > 0 ? "+" + p.lastRoundGain : ""}</span>
-            <span class="sc">${p.score}</span>
+            <div class="barwrap"><div class="bar" style="width:${Math.round((p.gold / max) * 100)}%"></div></div>
+            <span class="sc">🪙${p.gold}</span>
           </div>`).join("")}
       </div>
-    </div>`);
-  }
-
-  function renderFinalVote(reveal) {
-    const totalNeeded = players.filter((p) => p.connected).length * 2;
-    const votesIn = Object.values(fVotes).flat().length;
-    setApp(`<div class="screen">
-      <div class="round-sub headline">THE FINAL SLOP · ×${ROUNDS[round].mult}</div>
-      <div class="prompt-card">${esc(fPrompt)}</div>
-      <div class="clash-answers" style="flex-direction:column; align-items:center">
-        ${(reveal ? fResults : fAnswers).map((a, i) => `
-          <div class="answer-card ${reveal && i === 0 && a.count > 0 ? "winner" : ""}"
-               style="min-height:0; ${reveal ? `animation-delay:${i * 0.2}s` : ""}">
-            <div class="atext">${esc(a.text)}</div>
-            ${reveal ? `<div class="author">— ${a.player ? esc(a.player.avatar + " " + a.player.name) : "???"}
-              </div><div class="pts">${a.count} vote${a.count === 1 ? "" : "s"} · +${a.pts}</div>` : ""}
-          </div>`).join("")}
-      </div>
-      ${reveal ? "" : `<div class="vote-progress">TWO VOTES EACH — ${votesIn}/${totalNeeded} in</div>${timerHtml(secondsLeft())}`}
+      ${floorNum < FLOORS.length - 1 ? `<div class="status-note">Descending to floor ${floorNum + 2}…</div>` : ""}
     </div>`);
   }
 
   function renderWinner() {
-    const sorted = [...players].sort((a, b) => b.score - a.score);
-    const champ = sorted[0];
+    const s = standings();
+    const champ = s[0];
     setApp(`<div class="screen" style="justify-content:center">
       <div class="crown">👑</div>
       <div class="winner-name">${champ ? esc(champ.avatar + " " + champ.name) : "NOBODY"}</div>
-      <div class="round-sub">is the Grand Slopchampion with ${champ?.score ?? 0} points</div>
-      ${renderMiniBoard(sorted)}
+      <div class="round-sub">is the Richest Slob in the dungeon with 🪙${champ?.gold ?? 0}</div>
+      <div class="board-list" style="max-width:640px">
+        ${s.map((p, i) => `
+          <div class="board-row ${i === 0 ? "first" : ""}">
+            <span class="em">${p.avatar}</span><span class="nm">${esc(p.name)}</span>
+            <div class="barwrap"><div class="bar" style="width:${Math.round((p.gold / Math.max(1, champ?.gold || 1)) * 100)}%"></div></div>
+            <span class="sc">🪙${p.gold}</span>
+          </div>`).join("")}
+      </div>
       <div class="status-note">👑 ${esc(vip()?.name || "the VIP")} can hit PLAY AGAIN on their phone</div>
     </div>`);
-  }
-
-  function renderMiniBoard(sorted) {
-    const max = Math.max(1, sorted[0]?.score || 1);
-    return `<div class="board" style="max-width:640px">
-      ${sorted.map((p, i) => `
-        <div class="board-row ${i === 0 ? "first" : ""}">
-          <span class="em">${p.avatar}</span><span class="nm">${esc(p.name)}</span>
-          <div class="barwrap"><div class="bar" style="width:${Math.round((p.score / max) * 100)}%"></div></div>
-          <span class="sc">${p.score}</span>
-        </div>`).join("")}
-    </div>`;
   }
 
   return { start };

@@ -1,5 +1,5 @@
-// FRIENDSLOP player (the phone). Renders whatever view the host sends,
-// captures answers/votes, and fights hard to reconnect if the phone naps.
+// SLOP QUEST player (the phone). Renders whatever view the host sends,
+// captures card picks and choices, and fights hard to reconnect if the phone naps.
 
 const Player = (() => {
   let peer = null;
@@ -8,10 +8,8 @@ const Player = (() => {
   let me = { name: "", avatar: "" };
   let joined = false;
   let view = null; // last view from host
+  let lastViewJson = null;
   let localScreen = null;
-  let answerQueue = [];
-  let answerTotal = 0;
-  let isFinalAnswer = false;
   let reconnectTries = 0;
   let reconnectTimer = null;
   let intentionalClose = false;
@@ -30,7 +28,7 @@ const Player = (() => {
     localStorage.setItem("fs_name", name);
     localStorage.setItem("fs_avatar", avatar);
     joined = false;
-    renderConnecting("Sliding into room " + roomCode + "…");
+    renderConnecting("Descending into room " + roomCode + "…");
     openPeer();
     // If the host goes silent (dead link the browser hasn't noticed), reconnect.
     clearInterval(watchdog);
@@ -136,26 +134,30 @@ const Player = (() => {
   }
 
   function handleView(v) {
+    // Don't clobber a pick in progress: while we're locally choosing a card or
+    // a target, ignore host re-sends of the same pick screen (roster churn etc).
+    if ((localScreen === "pick" || localScreen === "pick-target") && v.screen === "pick") { view = v; return; }
+    const json = JSON.stringify(v);
+    if (json === lastViewJson && v.screen === localScreen) return; // no flicker on identical views
+    lastViewJson = json;
     view = v;
-    // Don't clobber in-progress typing: while locally on the answer screen,
-    // ignore host answer-view refreshes (our local queue is ahead of the host).
-    if (localScreen === "answer" && v.screen === "answer") return;
     render(v);
   }
 
   // ================= rendering =================
 
   function topbar() {
+    const hearts = view?.hearts != null ? "❤️".repeat(Math.max(0, view.hearts)) : "";
     return `<div class="topbar">
       <div class="you-banner"><span class="em">${me.avatar}</span><span>${esc(me.name)}</span></div>
-      <div class="score-pill">${view?.score ?? 0}</div>
+      <div class="you-banner"><span class="heartsp">${hearts}</span><span class="score-pill">🪙${view?.gold ?? 0}</span></div>
     </div>`;
   }
 
   function renderConnecting(msg) {
     localScreen = "connecting";
     setApp(`<div class="screen" style="justify-content:center;min-height:80dvh">
-      <div class="bigwait">🥣</div>
+      <div class="bigwait">🕯️</div>
       <div class="status-note">${esc(msg)}</div>
     </div>`);
   }
@@ -163,6 +165,7 @@ const Player = (() => {
   function renderReconnecting() {
     if (localScreen === "reconnecting") return;
     localScreen = "reconnecting";
+    lastViewJson = null;
     setApp(`<div class="screen" style="justify-content:center;min-height:80dvh">
       <div class="bigwait">📡</div>
       <h2>Reconnecting…</h2>
@@ -179,9 +182,8 @@ const Player = (() => {
     switch (v.screen) {
       case "lobby": return renderLobby(v);
       case "wait": return renderWait(v);
-      case "answer": return renderAnswer(v);
-      case "vote": return renderVote(v);
-      case "fvote": return renderFinalVote(v);
+      case "pick": return renderPick(v);
+      case "choice": return renderChoice(v);
       case "winner": return renderWinner(v);
       default: return renderWait({ big: "🫠", msg: "…" });
     }
@@ -191,7 +193,7 @@ const Player = (() => {
     localScreen = "lobby";
     setApp(`<div class="screen">
       ${topbar()}
-      <div class="logo-sm">FRIEND<span style="color:var(--pink)">SLOP</span></div>
+      <div class="logo-sm">SLOP<span style="color:var(--pink)">QUEST</span></div>
       <div class="bigwait">${me.avatar}</div>
       <h2>You're in!</h2>
       <div class="player-grid">
@@ -199,7 +201,7 @@ const Player = (() => {
       </div>
       ${v.isVip
         ? `<button class="btn pink" id="startBtn" ${v.canStart ? "" : "disabled"}>
-             ${v.canStart ? "START THE SLOP" : "NEED 3+ PLAYERS"}</button>
+             ${v.canStart ? "ENTER THE DUNGEON" : "NEED 3+ PLAYERS"}</button>
            <div class="status-note">You're the VIP. The power. The responsibility.</div>`
         : `<div class="status-note">Waiting for the VIP to start. Heckle them.</div>`}
     </div>`);
@@ -212,98 +214,79 @@ const Player = (() => {
     setApp(`<div class="screen" style="justify-content:center;min-height:80dvh">
       ${topbar()}
       <div class="spacer"></div>
-      <div class="bigwait">${v.big || "🥣"}</div>
+      <div class="bigwait">${v.big || "🕯️"}</div>
       <div class="status-note" style="font-size:1.15rem">${esc(v.msg || "Hang tight…")}</div>
       <div class="spacer"></div>
     </div>`);
   }
 
-  function renderAnswer(v) {
-    localScreen = "answer";
-    answerQueue = v.prompts.slice();
-    answerTotal = v.prompts.length;
-    isFinalAnswer = !!v.final;
-    showNextPrompt(v.seconds);
-  }
-
-  function showNextPrompt(seconds) {
-    if (answerQueue.length === 0) {
-      localScreen = "wait";
-      renderWait({ big: "🍳", msg: "Slop submitted. Waiting on the slowpokes…" });
-      return;
-    }
-    const item = answerQueue[0];
-    const idx = answerTotal - answerQueue.length;
-    setApp(`<div class="screen">
-      ${topbar()}
-      ${seconds != null ? timerHtml(seconds) : ""}
-      ${answerTotal > 1 ? `<div class="progress-dots">
-        ${Array.from({ length: answerTotal }, (_, i) => `<div class="dot ${i < idx ? "on" : ""}"></div>`).join("")}
-      </div>` : ""}
-      <div class="prompt-card">${esc(item.prompt)}</div>
-      <textarea class="input" id="ans" maxlength="150" rows="3"
-        placeholder="${isFinalAnswer ? "Make it count…" : "Type something incredible (or terrible)…"}"></textarea>
-      <div class="status-note"><span id="chars">150</span> characters of slop left</div>
-      <button class="btn" id="sendBtn">SERVE IT 🥣</button>
-    </div>`);
-    const ta = $("#ans");
-    ta.focus();
-    ta.oninput = () => { $("#chars").textContent = 150 - ta.value.length; };
-    $("#sendBtn").onclick = () => {
-      const text = ta.value.trim();
-      if (!text) { ta.placeholder = "You have to type SOMETHING."; return; }
-      SFX.pop();
-      send({ t: "answer", cid: item.cid, text });
-      answerQueue.shift();
-      // keep the same deadline for the next prompt
-      const t = document.querySelector(".timer[data-ends]");
-      const remaining = t ? Math.max(0, Math.ceil((Number(t.dataset.ends) - Date.now()) / 1000)) : null;
-      showNextPrompt(remaining);
-    };
-  }
-
-  function renderVote(v) {
-    localScreen = "vote";
+  function renderPick(v) {
+    localScreen = "pick";
     setApp(`<div class="screen">
       ${topbar()}
       ${timerHtml(v.seconds)}
-      <h3>Which slop slops harder?</h3>
-      <div class="prompt-card">${esc(v.prompt)}</div>
-      ${v.options.map((o, i) => `<button class="vote-opt" data-i="${i}">${esc(o)}</button>`).join("")}
+      <div class="status-note">Turn ${v.turn}/${v.turnCap} · you're on tile ${v.pos + 1}/${v.boardLen}</div>
+      <h3>Pick a card</h3>
+      ${v.hand.map((c, i) => `
+        <button class="card-btn" data-i="${i}">
+          <span class="cemoji">${c.emoji}</span>
+          <span class="ctext"><span class="cname">${esc(c.name)}</span><span class="cdesc">${esc(c.desc)}</span></span>
+        </button>`).join("")}
     </div>`);
-    document.querySelectorAll(".vote-opt").forEach((b) => {
+    document.querySelectorAll(".card-btn").forEach((b) => {
       b.onclick = () => {
+        const i = Number(b.dataset.i);
+        const card = v.hand[i];
         SFX.pop();
-        document.querySelectorAll(".vote-opt").forEach((x) => (x.disabled = true));
-        b.classList.add("picked");
-        send({ t: "vote", cid: v.cid, pick: Number(b.dataset.i) });
-        setTimeout(() => renderWait({ big: "🗳️", msg: "Vote's in. Democracy is beautiful." }), 350);
+        if (card.target) renderTargetPick(v, i, card);
+        else lockPick(i, null);
       };
     });
   }
 
-  function renderFinalVote(v) {
-    localScreen = "fvote";
+  function renderTargetPick(v, cardIdx, card) {
+    localScreen = "pick-target";
     setApp(`<div class="screen">
       ${topbar()}
       ${timerHtml(v.seconds)}
-      <h3>${v.votesLeft} vote${v.votesLeft === 1 ? "" : "s"} left</h3>
-      <div class="prompt-card">${esc(v.prompt)}</div>
-      ${v.options.map((o) => `<button class="vote-opt ${v.picked.includes(o.aid) ? "picked" : ""}"
-          data-aid="${o.aid}" ${v.picked.includes(o.aid) ? "disabled" : ""}>${esc(o.text)}</button>`).join("")}
+      <h3>${card.emoji} ${esc(card.name)} — on whom?</h3>
+      ${v.others.map((o) => `
+        <button class="card-btn" data-id="${o.id}">
+          <span class="cemoji">${o.avatar}</span>
+          <span class="ctext"><span class="cname">${esc(o.name)}</span>
+          <span class="cdesc">tile ${o.pos + 1} · 🪙${o.gold}</span></span>
+        </button>`).join("")}
+      <button class="btn ghost" id="backBtn">← different card</button>
     </div>`);
-    let left = v.votesLeft;
-    document.querySelectorAll(".vote-opt:not(.picked)").forEach((b) => {
+    document.querySelectorAll(".card-btn").forEach((b) => {
+      b.onclick = () => { SFX.pop(); lockPick(cardIdx, b.dataset.id); };
+    });
+    $("#backBtn").onclick = () => renderPick(view && view.screen === "pick" ? view : v);
+  }
+
+  function lockPick(idx, target) {
+    send({ t: "pick", idx, target });
+    localScreen = "wait";
+    renderWait({ big: "🔒", msg: "Locked in. Watch the TV and act innocent." });
+  }
+
+  function renderChoice(v) {
+    localScreen = "choice";
+    SFX.reveal();
+    setApp(`<div class="screen">
+      ${topbar()}
+      ${timerHtml(v.seconds)}
+      <div class="prompt-card">${esc(v.title)} Everyone's watching. No pressure.</div>
+      ${v.options.map((o) => `
+        <button class="card-btn" data-id="${o.id}">
+          <span class="ctext"><span class="cname">${esc(o.label)}</span><span class="cdesc">${esc(o.desc || "")}</span></span>
+        </button>`).join("")}
+    </div>`);
+    document.querySelectorAll(".card-btn").forEach((b) => {
       b.onclick = () => {
-        if (left <= 0 || b.disabled) return;
         SFX.pop();
-        left--;
-        b.disabled = true;
-        b.classList.add("picked");
-        send({ t: "fvote", aid: b.dataset.aid });
-        const h = document.querySelector("h3");
-        if (h) h.textContent = `${left} vote${left === 1 ? "" : "s"} left`;
-        if (left <= 0) setTimeout(() => renderWait({ big: "🗳️", msg: "Votes cast. May the best slop win." }), 350);
+        send({ t: "choice", optionId: b.dataset.id });
+        renderWait({ big: "🎲", msg: "Fate is deciding…" });
       };
     });
   }
@@ -313,11 +296,11 @@ const Player = (() => {
     const won = v.rank === 1;
     setApp(`<div class="screen" style="justify-content:center">
       ${topbar()}
-      <div class="bigwait">${won ? "👑" : "🥣"}</div>
-      <h2>${won ? "YOU WON!" : `You came ${ordinalP(v.rank)}`}</h2>
-      <div class="status-note">${v.champ ? esc(`${v.champ.avatar} ${v.champ.name} is the Grand Slopchampion.`) : ""}
-        ${won ? "Gloat responsibly." : "There's always next slop."}</div>
-      ${v.isVip ? '<button class="btn pink" id="againBtn">PLAY AGAIN</button>' : '<div class="status-note">The VIP can start another round.</div>'}
+      <div class="bigwait">${won ? "👑" : "🕯️"}</div>
+      <h2>${won ? "RICHEST SLOB!" : `You came ${ordinalP(v.rank)}`}</h2>
+      <div class="status-note">${v.champ ? esc(`${v.champ.avatar} ${v.champ.name} escaped with 🪙${v.champ.gold}.`) : ""}
+        ${won ? "Gloat responsibly." : "The dungeon will remember you. Probably."}</div>
+      ${v.isVip ? '<button class="btn pink" id="againBtn">DELVE AGAIN</button>' : '<div class="status-note">The VIP can start another delve.</div>'}
     </div>`);
     if (won) Confetti.burst(140);
     const b = $("#againBtn");
